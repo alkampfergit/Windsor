@@ -15,7 +15,8 @@
 namespace Castle.Windsor.Extensions.DependencyInjection.Scope
 {
 	using System;
-	using System.Threading;
+	using System.Collections.Concurrent;
+	using System.Collections.Generic;
 	using Castle.Core;
 	using Castle.MicroKernel;
 	using Castle.MicroKernel.Lifestyle.Scoped;
@@ -23,44 +24,95 @@ namespace Castle.Windsor.Extensions.DependencyInjection.Scope
 	internal  abstract class ExtensionContainerScopeBase : ILifetimeScope
 	{
 		public static readonly string TransientMarker = "Transient";
-		private readonly IScopeCache scopeCache;
+		private static readonly Action<Burden> noAfterCreated = _ => { };
 
-		protected ExtensionContainerScopeBase()
-		{
-			scopeCache = new ScopeCache();
-		}
+		// Lookups are lock free and a slot is added once per component: one write lock keeps a scope cheap to create.
+		private readonly ConcurrentDictionary<ComponentModel, ScopedInstance> scopedInstances =
+			new ConcurrentDictionary<ComponentModel, ScopedInstance>(concurrencyLevel: 1, capacity: 31);
+		private readonly object burdensLock = new object();
+		// Burdens in creation order, null once the scope is disposed.
+		private volatile List<Burden> burdens = new List<Burden>();
 
 		internal virtual ExtensionContainerScopeBase RootScope { get; set; }
 
 		public virtual void Dispose()
 		{
-			if (scopeCache is IDisposable disposableCache)
+			List<Burden> toRelease;
+			lock (burdensLock)
 			{
-				disposableCache.Dispose();
+				toRelease = burdens;
+				burdens = null;
+			}
+			if (toRelease == null)
+			{
+				return;
+			}
+			scopedInstances.Clear();
+			for (var i = toRelease.Count - 1; i >= 0; i--)
+			{
+				toRelease[i].Release();
 			}
 		}
 
 		public Burden GetCachedInstance(ComponentModel model, ScopedInstanceActivationCallback createInstance)
 		{
-			lock (scopeCache)
+			if (burdens == null)
 			{
-				// Add transient's burden to scope so it gets released
-				if (model.Configuration.Attributes.Get(TransientMarker) == bool.TrueString)
-				{
-					var transientBurden = createInstance(_ => {});
-					scopeCache[transientBurden] = transientBurden;
-					return transientBurden;
-				}
+				throw Disposed();
+			}
 
-				var scopedBurden = scopeCache[model];
-				if (scopedBurden != null)
-				{
-					return scopedBurden;
-				}
-				scopedBurden = createInstance((_) => {});
-				scopeCache[model] = scopedBurden;
+			// Add transient's burden to scope so it gets released
+			if (model.Configuration.Attributes.Get(TransientMarker) == bool.TrueString)
+			{
+				var transientBurden = createInstance(noAfterCreated);
+				Track(transientBurden);
+				return transientBurden;
+			}
+
+			var scopedInstance = scopedInstances.GetOrAdd(model, _ => new ScopedInstance());
+			var scopedBurden = scopedInstance.Burden;
+			if (scopedBurden != null)
+			{
 				return scopedBurden;
 			}
+
+			// The lock belongs to this component only: other components of the scope are never blocked by its creation.
+			lock (scopedInstance)
+			{
+				scopedBurden = scopedInstance.Burden;
+				if (scopedBurden == null)
+				{
+					scopedBurden = createInstance(noAfterCreated);
+					Track(scopedBurden);
+					scopedInstance.Burden = scopedBurden;
+				}
+				return scopedBurden;
+			}
+		}
+
+		private void Track(Burden burden)
+		{
+			lock (burdensLock)
+			{
+				if (burdens != null)
+				{
+					burdens.Add(burden);
+					return;
+				}
+			}
+			// The scope was disposed while the instance was being created: nothing else will release it.
+			burden.Release();
+			throw Disposed();
+		}
+
+		private static ObjectDisposedException Disposed()
+		{
+			return new ObjectDisposedException("Scope cache was already disposed. This is most likely a bug in the calling code.");
+		}
+
+		private sealed class ScopedInstance
+		{
+			public volatile Burden Burden;
 		}
 	}
 }
